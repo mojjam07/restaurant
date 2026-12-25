@@ -1,0 +1,115 @@
+// Needs a built API and an EMPTY MongoDB replica set in E2E_MONGODB_URI. Run: npm run test:e2e
+import { spawn, execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
+const uri = process.env.E2E_MONGODB_URI;
+if (!uri || !/e2e/.test(uri)) throw new Error("Set E2E_MONGODB_URI to a throwaway database with 'e2e' in its name");
+const origin = "http://localhost:5173", password = "e2e-password-123";
+const env = { ...process.env, MONGODB_URI: uri, JWT_SECRET: "e2e-secret-only", SEED_PASSWORD: password, PORT: "4555", WEB_ORIGIN: origin, NODE_ENV: "test" };
+execFileSync("npx", ["tsx", "src/seed.ts"], { env, stdio: "inherit" });
+const server = spawn("node", ["dist/server.js"], { env, stdio: ["ignore", "pipe", "inherit"] });
+await new Promise((ok, no) => { server.stdout.on("data", ok); server.on("exit", () => no(new Error("API did not start"))); });
+async function call(path, { token, method = "GET", body, cookie, status = 200 } = {}) {
+  const r = await fetch("http://localhost:4555/api" + path, { method, body: body && JSON.stringify(body),
+    headers: { "Content-Type": "application/json", Origin: origin, ...(token && { Authorization: "Bearer " + token }), ...(cookie && { Cookie: cookie }) } });
+  const data = await r.json().catch(() => null);
+  assert.equal(r.status, status, `${method} ${path}: ${r.status} ${JSON.stringify(data)}`);
+  return { data, cookie: r.headers.get("set-cookie")?.split(";")[0] };
+}
+const step = (s) => console.log("ok -", s);
+try {
+  const login = async (n) => (await call("/auth/login", { method: "POST", body: { email: n + "@demo.ng", password } }));
+  const su = (await login("super")).data.token, kitchen = (await login("kitchen")).data.token, rider = (await login("rider")).data.token;
+  const reg = await call("/auth/register", { method: "POST", body: { name: "Ada", email: "ada@example.ng", password } });
+  const customer = reg.data.token;
+  const fresh = await call("/auth/refresh", { method: "POST", cookie: reg.cookie });
+  await call("/auth/refresh", { method: "POST", cookie: reg.cookie, status: 401 });
+  assert.ok(fresh.cookie); step("register and refresh rotation");
+  await call("/orders", { token: customer, status: 403 });
+  await call("/inventory", { token: customer, status: 403 });
+  await call("/audit", { token: kitchen, status: 403 }); step("role checks");
+
+  const [branch] = (await call("/branches")).data, b = branch._id;
+  const [meal] = (await call("/foods?branch=" + b)).data;
+  const rice = (await call("/inventory", { token: su, method: "POST", status: 201, body: { branchId: b, name: "Rice", unit: "kg", minimum: 1, cost: 1000 } })).data;
+  await call(`/inventory/${rice._id}/move`, { token: su, method: "POST", body: { type: "in", qty: 10 } });
+  await call("/inventory/recipe/" + meal._id, { token: su, method: "PUT", body: { ignoreStock: false, recipe: [{ ingredientId: rice._id, qty: 2 }] } });
+  await call("/promos", { token: su, method: "POST", status: 201, body: { code: "ONCE", type: "fixed", value: 500, minOrder: 0, usageLimit: 1, perCustomer: 0, expiresAt: "" } });
+  const body = { branchId: b, type: "delivery", method: "cash", code: "once", address: "1 Test Street, Oshodi", customer: { name: "Ada", phone: "08012345678" }, items: [{ foodId: meal._id, qty: 2, options: [] }] };
+  const place = async (extra = {}, status = 201) => (await call("/orders", { token: customer, method: "POST", status, body: { ...body, ...extra } })).data;
+  const set = (n, s, token = su, status = 200, reason) => call(`/orders/${n}/status`, { token, method: "PATCH", status, body: { status: s, reason } });
+
+  const first = (await place()).number;
+  await place({}, 409);
+  await set(first, "Rejected", su, 200, "test");
+  const n = (await place()).number; step("promo limit and release");
+  await place({ code: "", items: [{ foodId: meal._id, qty: 50, options: [] }] }, 409); step("stock check");
+  await set(n, "Ready", su, 409);
+  await set(n, "Confirmed", kitchen, 409);
+  await set(n, "Confirmed", su, 409);
+  const before = (await call("/orders/track/" + n)).data.total;
+  await call(`/orders/${n}/assign-delivery`, { token: su, method: "POST", body: { email: "rider@demo.ng" } });
+  assert.equal((await call("/orders/track/" + n)).data.total, before + 1500); step("rider fee added when staff pick the rider");
+  await set(n, "Confirmed");
+  const race = await Promise.allSettled([set(n, "Preparing", kitchen), set(n, "Preparing", su)]);
+  assert.equal(race.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal((await call("/inventory", { token: su })).data.items[0].quantity, 6); step("stock deducted once under concurrency");
+  const [ticket] = (await call("/orders", { token: kitchen })).data;
+  assert.ok(ticket.items && !ticket.customer && !ticket.payment && !ticket.address); step("kitchen sees no customer details");
+  await set(n, "Ready", kitchen);
+  await call(`/orders/${n}/assign-delivery`, { token: su, method: "POST", body: { email: "rider@demo.ng" } });
+  await call(`/orders/${n}/accept`, { token: rider, method: "POST" });
+  await set(n, "Out for Delivery", rider);
+  await set(n, "Delivered", rider, 400);
+  await set(n, "Delivered", rider, 200, "Ada");
+  const tracked = (await call("/orders/track/" + n)).data;
+  assert.equal(tracked.status, "Delivered"); assert.equal(tracked.payment.status, "Successful"); step("full delivery lifecycle");
+  assert.equal((await call("/my/orders", { token: customer })).data.length, 2); step("customer history");
+
+  const other = (await call("/branches", { token: su, method: "POST", status: 201, body: { name: "Second", deliveryFee: 0, restaurantId: branch.restaurantId } })).data;
+  await call("/staff", { token: su, method: "POST", status: 201, body: { email: "m2@demo.ng", password, role: "manager", branchId: other._id } });
+  const m2 = (await login("m2")).data.token;
+  assert.equal((await call("/orders", { token: m2 })).data.length, 0);
+  await set(n, "Cancelled", m2, 404);
+  assert.equal((await call("/orders/search", { token: m2 })).data.total, 0); step("branch isolation");
+
+  await call("/foods/" + meal._id, { token: su, method: "PATCH", body: { salePrice: meal.price - 500 } });
+  await call(`/orders/${n}/reviews`, { method: "POST", status: 201, body: { foodId: meal._id, rating: 4, comment: "Good" } });
+  await call(`/orders/${n}/reviews`, { method: "POST", status: 409, body: { foodId: meal._id, rating: 1 } });
+  const home = (await call("/home")).data; assert.equal(home.offers.length, 1); assert.equal(home.offers[0].rating, 4); step("sale price and one review per meal");
+  const applied = { restaurant: "Mama Put", area: "Yaba", phone: "08011111111", owner: "Bola", email: "bola@example.ng", password };
+  await call("/restaurants/apply", { method: "POST", status: 201, body: applied });
+  assert.equal((await call("/restaurants")).data.length, 1);
+  const owner = (await call("/auth/login", { method: "POST", body: { email: applied.email, password } })).data.token;
+  assert.equal((await call("/orders/search", { token: owner })).data.total, 0);
+  await call("/categories", { token: owner, method: "POST", status: 403, body: { name: "Mine" } });
+  await call("/restaurants/" + branch.restaurantId, { token: owner, method: "PUT", status: 403, body: {} });
+  const pending = (await call("/restaurants/manage", { token: su })).data.find((r) => r.name === "Mama Put");
+  await call(`/restaurants/${pending._id}/status`, { token: su, method: "PATCH", body: { status: "approved" } });
+  assert.equal((await call("/restaurants")).data.length, 2); step("restaurant sign-up, approval and isolation");
+  const [mine] = (await call("/branches?mine=1", { token: owner })).data;
+  await call("/branches", { token: owner, method: "POST", status: 201, body: { name: "Ikeja", deliveryFee: 500, restaurantId: branch.restaurantId } });
+  const two = (await call("/branches?mine=1", { token: owner })).data;
+  assert.equal(two.length, 2); assert.ok(two.every((x) => x.restaurantId === mine.restaurantId));
+  await call("/branches/" + b, { token: owner, method: "PATCH", status: 403, body: { deliveryFee: 1 } });
+  await call("/staff", { token: owner, method: "POST", status: 201, body: { email: "ikeja@example.ng", password, role: "manager", branchId: two.find((x) => x.name === "Ikeja")._id } });
+  step("owner runs every branch of their own restaurant only");
+  const at = (min) => new Date(Date.now() + min * 60_000).toISOString();
+  await place({ code: "", scheduledFor: at(5) }, 409);
+  await place({ code: "", scheduledFor: at(180) }); step("scheduled orders need enough notice");
+  const money = (await call(`/statement?from=2000-01-01&to=2100-01-01`, { token: owner })).data;
+  assert.ok(money.every((m) => m.restaurant === "Mama Put"));
+  assert.ok((await call("/audit", { token: owner })).data.every((a) => a.actor !== "super@demo.ng")); step("owners see only their own money and audit trail");
+  const riderRow = (await call("/staff", { token: su })).data.find((u) => u.email === "rider@demo.ng");
+  await call("/staff/" + riderRow._id, { token: su, method: "PATCH", body: { active: false } });
+  await call("/orders", { token: rider, status: 401 });
+  await call("/auth/login", { method: "POST", status: 401, body: { email: "rider@demo.ng", password } }); step("deactivated staff lose access at once");
+  await call("/home"); step("homepage data");
+  const total = tracked.total;
+  await call(`/orders/${n}/refund`, { token: su, method: "POST", status: 400, body: { amount: total + 1, reason: "too much" } });
+  await call(`/orders/${n}/refund`, { token: su, method: "POST", body: { amount: 100, reason: "cold food" } });
+  const today = new Date(Date.now() + 3_600_000).toISOString().slice(0, 10);
+  assert.equal((await call(`/reports/summary?from=${today}&to=${today}`, { token: su })).data.totals.revenue, total - 100); step("refund and revenue");
+  assert.ok((await call("/notifications", { token: customer })).data.unread > 0);
+  assert.ok((await call("/audit", { token: su })).data.length > 0); step("notifications and audit");
+  console.log("ALL END-TO-END CHECKS PASSED");
+} finally { server.kill(); }
